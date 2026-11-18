@@ -771,6 +771,65 @@ else()
 
 endif (RESTEASY_VERSION)
 
+if(WITH_ACME_DNSJAVA)
+    if(DNSJAVA_JAR)
+        # preserve an explicit/cached override
+
+        string(FIND "${DNSJAVA_JAR}" "${CMAKE_SOURCE_DIR}/" _dnsjava_source_index)
+        if(_dnsjava_source_index EQUAL 0)
+            set(DNSJAVA_BUNDLED TRUE)
+        endif()
+        set(DNSJAVA_LINK "../../../../../../../../${DNSJAVA_JAR}")
+
+    else()
+        if (EXISTS "${CMAKE_SOURCE_DIR}/base/acme/lib")
+            execute_process(
+                COMMAND ls ${CMAKE_SOURCE_DIR}/base/acme/lib
+                COMMAND sed -n "s/^dnsjava-\\(.*\\)\\.jar$/\\1/p"
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                OUTPUT_VARIABLE DNSJAVA_VERSION
+            )
+            if (DNSJAVA_VERSION)
+                string(REPLACE "\n" ";" _dnsjava_versions "${DNSJAVA_VERSION}")
+                list(LENGTH _dnsjava_versions _dnsjava_version_count)
+                if (_dnsjava_version_count GREATER 1)
+                    string(REPLACE ";" ", " _dnsjava_version_list "${_dnsjava_versions}")
+                    message(FATAL_ERROR "Multiple dnsjava JARs found in ${CMAKE_SOURCE_DIR}/base/acme/lib (${_dnsjava_version_list}); keep only the runtime JAR")
+                endif()
+            endif()
+        endif (EXISTS "${CMAKE_SOURCE_DIR}/base/acme/lib")
+
+        if (DNSJAVA_VERSION)
+            # use bundled JAR
+
+            set(DNSJAVA_JAR "${CMAKE_SOURCE_DIR}/base/acme/lib/dnsjava-${DNSJAVA_VERSION}.jar")
+            set(DNSJAVA_LINK "dnsjava-${DNSJAVA_VERSION}.jar")
+            set(DNSJAVA_BUNDLED TRUE)
+
+        else()
+            # use system JAR
+
+            if(XMVN_RESOLVE)
+                execute_process(
+                    COMMAND ${XMVN_RESOLVE} dnsjava:dnsjava
+                    OUTPUT_VARIABLE DNSJAVA_JAR
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                )
+            else()
+                find_file(DNSJAVA_JAR
+                    NAMES
+                        dnsjava.jar
+                    PATHS
+                        /usr/share/java
+                        /usr/share/java/dnsjava
+                )
+            endif(XMVN_RESOLVE)
+            set(DNSJAVA_LINK "../../../../../../../../${DNSJAVA_JAR}")
+
+        endif (DNSJAVA_VERSION)
+    endif()
+endif(WITH_ACME_DNSJAVA)
+
 find_file(JASPIC_API_JAR
     NAMES
         jaspic-api.jar
