@@ -379,31 +379,35 @@ public final class DefaultCAAValidator implements CAAValidator {
             }
         }
 
-        for (Map.Entry<String, String> parameter : parameters.entrySet()) {
-            if (!Set.of("accounturi", "validationmethods").contains(parameter.getKey())) {
+        for (String key : parameters.keySet()) {
+            if (!key.equals("accounturi") && !key.equals("validationmethods")) {
                 return Reason.UNSUPPORTED_PARAMETERS;
             }
-            if (context == null) {
+        }
+        if (!parameters.isEmpty() && context == null) {
+            return Reason.MISSING_BINDING_CONTEXT;
+        }
+
+        // Check account before method so diagnostic reasons do not depend on
+        // map iteration or the parameter order in the record. Both must match.
+        String account = parameters.get("accounturi");
+        if (account != null) {
+            if (context.accountUri().isEmpty()) {
                 return Reason.MISSING_BINDING_CONTEXT;
             }
-            if (parameter.getKey().equals("accounturi")) {
-                // RFC 8657 Section 3 requires the URI to identify the requesting account.
-                // This implementation uses exact string comparison without normalization.
-                if (context.accountUri().isEmpty()) {
-                    return Reason.MISSING_BINDING_CONTEXT;
-                }
-                if (!context.accountUri().get().toString().equals(parameter.getValue())) {
-                    return Reason.ACCOUNT_NOT_AUTHORIZED;
-                }
-            } else {
-                if (context.validationMethod().isEmpty()) {
-                    return Reason.MISSING_BINDING_CONTEXT;
-                }
-                // RFC 8657 Section 4: require the method used for this name.
-                String methods = parameter.getValue();
-                if (!matchesValidationMethod(methods, context.validationMethod().get())) {
-                    return Reason.VALIDATION_METHOD_NOT_AUTHORIZED;
-                }
+            // RFC 8657 Section 3: compare the trusted account URI exactly.
+            if (!context.accountUri().get().toString().equals(account)) {
+                return Reason.ACCOUNT_NOT_AUTHORIZED;
+            }
+        }
+        String methods = parameters.get("validationmethods");
+        if (methods != null) {
+            if (context.validationMethod().isEmpty()) {
+                return Reason.MISSING_BINDING_CONTEXT;
+            }
+            // RFC 8657 Section 4: require the method used for this name.
+            if (!matchesValidationMethod(methods, context.validationMethod().get())) {
+                return Reason.VALIDATION_METHOD_NOT_AUTHORIZED;
             }
         }
 

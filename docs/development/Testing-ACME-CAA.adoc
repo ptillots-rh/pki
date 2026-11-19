@@ -2,16 +2,28 @@
 
 == Scope ==
 
-These instructions cover the shared CAA policy engine and optional dnsjava
-adapter. The adapter is disabled by default. Building it does not enable CAA
-enforcement in ACME. Installed enrollment and enforcement testing requires
-the separate ACME integration.
+These instructions cover the shared CAA policy engine, optional dnsjava
+adapter and ACME finalization integration. The adapter is disabled by default.
+Building it does not enable CAA enforcement in ACME. Installed enrollment
+and enforcement testing also requires an installed CA and ACME service.
 
 Start with the normal prerequisites in link:Building_PKI.md[Building PKI].
 Maven resolves the adapter dependency through its configured repositories
 and local cache; no manual JAR preparation is needed for these tests.
 
 == Maven Tests ==
+
+Tests that verify CSR signatures need native JSS and matching Maven artifacts.
+In the Fedora builder, import the installed JSS RPM artifacts before the first
+Maven run. This also supplies JSS Tomcat 10.1, which is not currently available
+from the public Maven repository:
+
+....
+bash tests/caa-plugin/prepare-ci.sh
+....
+
+This changes only the local Maven cache. Other development environments must
+provide matching Java/native JSS through their normal build setup.
 
 Run the core tests without either optional profile:
 
@@ -29,7 +41,7 @@ python3 tests/caa-plugin/check-reports.py operational --prepare
 mvn -B -ntp -Pacme-dnsjava,acme-caa-tests \
     -pl tests/caa-plugin -am -Dapi.v1=true \
     -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
-    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,DNSJavaCAATcpClientTest,!CAADNSSECIntegrationTest' \
+    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,DNSJavaCAATcpClientTest,ACMEEngineCAATest,ACMEOrderServletCAATest,!CAADNSSECIntegrationTest' \
     -Dsurefire.failIfNoSpecifiedTests=false test
 python3 tests/caa-plugin/check-reports.py unit
 python3 tests/caa-plugin/check-reports.py operational
@@ -44,6 +56,131 @@ On an IPv6-capable host, add
 `-DargLine=-Djava.net.preferIPv6Addresses=true` to the Maven command to
 exercise IPv6 loopback. The adapter fixture uses
 `InetAddress.getLoopbackAddress()`, which selects `::1` in this mode.
+
+== Continuous Integration ==
+
+The link:../../.github/workflows/caa-tests.yml[CAA Tests workflow] runs on
+pushes and pull requests. It uses the Fedora PKI builder's
+`pki-builder-source` stage and native JSS libraries, without building RPMs.
+Normal builds keep the adapter disabled; only the test container enables
+`acme-dnsjava` and `acme-caa-tests`, using public dnsjava 3.7.1 by default.
+The workflow requires no downstream artifact credentials and publishes no
+packages. Its status check must be configured in repository rules if it is
+to be required for merging.
+
+The workflow separates container startup, dependency installation, Maven
+preparation and test execution into named steps:
+
+* link:../../tests/caa-plugin/prepare-ci.sh[prepare-ci.sh] imports the installed
+  JSS JARs and POMs into the local Maven cache. This keeps Java/native JSS
+  versions matched and supplies the unpublished Tomcat 10.1 artifact.
+  Repeated runs refresh those local entries without changing source POMs
+  or system configuration.
+* link:../../tests/caa-plugin/run-ci.sh[run-ci.sh] runs the Python enrollment,
+  migration and report-checker tests, followed by the required Java unit,
+  operational and private DNSSEC suites. BIND, its signing utilities and
+  Unbound are required for the DNSSEC suite. No installed CA, ACME service
+  or LDAP server is needed. The fixture uses ephemeral loopback ports and
+  a private trust anchor without changing host DNS or trust configuration.
+
+Report preparation removes old required results before each Java selection.
+Verification rejects missing, incomplete, failed or skipped required suites.
+A failed command stops the runner; capturing its output with `tee` does not
+hide the failure. Optional calibration profiles are not required CI suites.
+
+=== Reproduce the Workflow Locally ===
+
+Run from the repository root on a host with Docker and network access to
+the public image, Fedora and Maven repositories. These commands use the
+verified Fedora 44 environment; GitHub uses the normal branch defaults and
+repository overrides selected by `tests/bin/test-init.sh`.
+
+....
+docker build --target pki-builder-source \
+    --build-arg BASE_IMAGE=registry.fedoraproject.org/fedora:44 \
+    --build-arg COPR_REPO=@pki/master \
+    -t pki-caa-builder .
+docker run -d --name caa-tests --workdir /root/pki \
+    pki-caa-builder sleep infinity
+docker exec caa-tests dnf install -y maven bind bind-utils unbound python3-cryptography
+docker exec caa-tests bash tests/caa-plugin/prepare-ci.sh
+docker exec caa-tests bash tests/caa-plugin/run-ci.sh
+....
+
+Copy the reports before removing the container, including after a failed test:
+
+....
+docker cp caa-tests:/root/pki/tests/caa-plugin/target/ci-reports ./caa-reports
+docker rm -f caa-tests
+....
+
+Reports exist once the runner starts. A dependency-installation or preparation
+failure may occur before that directory is created; inspect the corresponding
+step output. Removing the container discards its Maven cache and fixture data.
+
+In an already prepared development container, run:
+
+....
+bash tests/caa-plugin/run-ci.sh
+....
+
+Both scripts accept additional Maven arguments. Add `-o` only after all
+required artifacts and plugins are cached. `DNSJAVA_VERSION` overrides the
+runner's default dependency version and requires its matching artifact to
+be available through Maven; it does not select a supplied RPM bundle.
+
+=== Results and Failure Diagnosis ===
+
+The runner retains output under `tests/caa-plugin/target/ci-reports`, including
+on failure. The workflow uploads this directory as the `caa-reports` artifact
+and retains it for 14 days:
+
+* `enrollment-helpers.log`, `upgrade-helpers.log` and `report-checker.log`
+  contain the Python helper results.
+* `unit-operational.log` and `dnssec.log` contain Maven output for each phase.
+* Module subdirectories contain Surefire XML and text reports with individual
+  test failures and stack traces.
+
+If Maven preparation cannot resolve JSS, confirm that the container uses the
+builder stage and has its matching JSS RPMs installed. Do not substitute an
+unrelated JAR just to satisfy dependency resolution.
+
+If a required report is missing or has the wrong count, inspect its Maven
+selection and Surefire report. A successful Maven exit alone does not prove
+that the required tests ran. For DNSSEC failures, check that `named`,
+`dnssec-keygen`, `dnssec-signzone`, `dnssec-dsfromkey` and `unbound` are installed;
+the CI runner enables the DNSSEC suite explicitly, so skipped tests fail its
+report check.
+
+Security-sensitive: collection includes only phase logs and regular Surefire
+XML/text files. Generated DNSSEC private keys and enrollment client state
+are excluded. Do not upload entire fixture or Certbot directories to diagnose
+failures. GitHub step logs remain available when failure occurs before report
+collection can start.
+
+=== Maintaining the CI Selection ===
+
+When adding or removing required Java tests, update `EXPECTED_TESTS` in
+`tests/caa-plugin/check-reports.py`. Add renamed or new required suites to
+`SUITES` and keep the runner's Maven selection and manual commands above in
+sync. The Python checker tests exercise report completeness and stale-result
+rejection; rerun them when changing the checker. Preserve the report-file
+allowlist when extending artifact collection.
+
+This workflow validates the upstream implementation and private resolver
+fixture. It does not qualify downstream approved artifacts, installed RPM
+upgrades, production resolver capacity or FIPS operation. Installed multi-name
+enrollment still needs the separately tracked ACME order-readiness fix.
+
+== Installed Enrollment Artifacts ==
+
+The installed enrollment harness, `tests/caa-plugin/enrollment/test-enrollment.sh`,
+retains Certbot account keys, certificate private keys, certificates and logs
+in the private `/tmp/pki-acme-test.*` directory printed by each run. Use a
+disposable test environment. Cleanup of these artifacts is manual: after
+collecting the required evidence, remove that run's directory. Do not attach
+private client state or keys to review comments or test reports. The exit trap
+restores temporary service settings but deliberately retains client artifacts.
 
 == Adapter Limits and Capacity Measurements ==
 

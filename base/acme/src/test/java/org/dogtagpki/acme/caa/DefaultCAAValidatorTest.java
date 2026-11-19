@@ -415,6 +415,42 @@ class DefaultCAAValidatorTest {
         }
     }
 
+    /** Account mismatch takes precedence when both restrictions fail, in either wire order. */
+    @Test
+    void bindingFailureReasonDoesNotDependOnParameterOrder() throws Exception {
+        for (String parameters : List.of(
+                "accounturi=https://acme.example/acct/other;validationmethods=http-01",
+                "validationmethods=http-01;accounturi=https://acme.example/acct/other")) {
+            InMemoryDNSClient client = new InMemoryDNSClient();
+            client.put("www.customer.test", record("www.customer.test", 0, "issue", ISSUER + ";" + parameters));
+            try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy())) {
+                CAADecision decision = validator.validate(requestWithContext("https://acme.example/acct/1", "dns-01"));
+                assertEquals(CAADecision.Outcome.DENY, decision.outcome(), parameters);
+                assertEquals(CAADecision.Reason.ACCOUNT_NOT_AUTHORIZED,
+                        decision.names().get(0).reason(), parameters);
+            }
+        }
+    }
+
+    /** Critical known tags are recognized without regard to case or wildcard applicability. */
+    @Test
+    void uppercaseCriticalKnownPropertiesRemainRecognized() throws Exception {
+        for (String tag : List.of("ISSUE", "ISSUEWILD", "IODEF")) {
+            for (boolean wildcard : List.of(false, true)) {
+                InMemoryDNSClient client = new InMemoryDNSClient();
+                String value = tag.equals("IODEF") ? "mailto:security@example.com" : ISSUER;
+                client.put("www.customer.test", record("www.customer.test", 128, tag, value));
+                try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy())) {
+                    CAADecision decision = validator.validate(request(name("www.customer.test", wildcard)));
+                    boolean applicable = tag.equals("ISSUE") || wildcard && tag.equals("ISSUEWILD");
+                    assertEquals(CAADecision.Outcome.ALLOW, decision.outcome(), tag);
+                    assertEquals(applicable ? CAADecision.Reason.ISSUER_AUTHORIZED
+                            : CAADecision.Reason.NO_RESTRICTION, decision.names().get(0).reason(), tag);
+                }
+            }
+        }
+    }
+
     /**
      * Matching an account in one record and a method in another cannot form a
      * grant. Reverse wire order too, then prove a wholly matching record allows.

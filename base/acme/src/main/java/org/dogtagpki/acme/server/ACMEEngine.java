@@ -8,6 +8,7 @@ package org.dogtagpki.acme.server;
 import java.io.File;
 import java.io.FileReader;
 import java.math.BigInteger;
+import java.net.URI;
 import java.net.URL;
 import java.security.AlgorithmParameters;
 import java.security.KeyFactory;
@@ -40,6 +41,7 @@ import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.lang3.NotImplementedException;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.http.client.utils.URIBuilder;
 import org.dogtagpki.acme.ACMEAccount;
 import org.dogtagpki.acme.ACMEAuthorization;
 import org.dogtagpki.acme.ACMEError;
@@ -102,6 +104,7 @@ public class ACMEEngine extends CMSEngine {
 
     private ACMEIssuerConfig issuerConfig;
     private ACMEIssuer issuer;
+    private ACMECAAValidator caaValidator;
 
     private ACMEScheduler scheduler;
 
@@ -191,6 +194,52 @@ public class ACMEEngine extends CMSEngine {
 
     public URL getBaseURL() {
         return config.getBaseURL();
+    }
+
+    /**
+     * Builds the account URI shared by registration and CAA account binding.
+     * Prefer configured baseURL; registration may fall back to requestURI when
+     * baseURL is absent. CAA passes null and requires configured server identity.
+     *
+     * Use the deployed webapp context (none for ROOT), replacing the base path and
+     * removing query and fragment components. Reject an unusable origin or missing
+     * context before constructing the URI.
+     */
+    public URI getAccountURI(URI requestURI, String accountID) throws Exception {
+        URI base = getBaseURL() == null ? requestURI : getBaseURL().toURI();
+
+        if (base == null) {
+            throw new IllegalStateException("CAA account binding requires baseURL in engine.conf");
+        }
+
+        validateAccountOrigin(base);
+
+        // Like the directory servlet, take the origin from baseURL and the
+        // context path from the deployed webapp, not from baseURL's path.
+        if (getID() == null) {
+            throw new IllegalStateException("ACME webapp context is not initialized");
+        }
+
+        String context = "ROOT".equals(getID()) ? "" : "/" + getID();
+        return new URIBuilder(base).removeQuery().setFragment(null)
+                .setPath(context + "/acct/" + accountID).build();
+    }
+
+    /**
+     * Validates an account URI's origin for registration and enabled CAA startup.
+     *
+     * - Require an HTTP(S) URI with a host and no embedded user information.
+     * - If a port is present, require the TCP port range 1 through 65535.
+     * - Leave path, query and fragment handling to getAccountURI().
+     * - Check only URI fields; this performs no DNS lookup or account access.
+     */
+    static void validateAccountOrigin(URI origin) {
+        if (origin.getHost() == null || origin.getUserInfo() != null
+                || (origin.getPort() != -1 && (origin.getPort() < 1 || origin.getPort() > 65535))
+                || !("https".equalsIgnoreCase(origin.getScheme())
+                        || "http".equalsIgnoreCase(origin.getScheme()))) {
+            throw new IllegalArgumentException("Invalid ACME account URL origin");
+        }
     }
 
     public void loadLoggingProperties(String loggingProperties) throws Exception {
@@ -489,6 +538,7 @@ public class ACMEEngine extends CMSEngine {
         initScheduler(acmeConfDir + File.separator + "scheduler.conf");
         initMonitors(acmeConfDir + File.separator + "configsources.conf");
         initRealm(acmeConfDir + File.separator + "realm.conf");
+        initCAA(acmeConfDir + File.separator + "caa.conf");
 
         logger.info("ACME engine started");
     }
@@ -545,6 +595,9 @@ public class ACMEEngine extends CMSEngine {
 
         logger.info("Stopping ACME engine");
 
+        // Close CAA admission before tearing down issuer and database resources.
+        shutdownCAA();
+
         shutdownRealm();
         shutdownMonitors();
         shutdownScheduler();
@@ -553,6 +606,46 @@ public class ACMEEngine extends CMSEngine {
         shutdownDatabase();
 
         logger.info("ACME engine stopped");
+    }
+
+    /**
+     * Initializes CAA once from startup configuration, including disabled policy.
+     * Publish the adapter only after construction succeeds; a missing adapter blocks
+     * finalization. Configuration changes require an instance restart.
+     */
+    public void initCAA(String filename) throws Exception {
+        if (caaValidator != null) {
+            throw new IllegalStateException("ACME CAA validator is already initialized");
+        }
+
+        caaValidator = new ACMECAAValidator(this, filename);
+    }
+
+    /**
+     * Closes CAA resources while retaining the validator's closed state.
+     * Repeated shutdown is safe, and late requests cannot obtain a fresh gate.
+     */
+    public void shutdownCAA() {
+        // Retain the closed validator so late requests cannot bypass enforcement.
+        if (caaValidator != null) {
+            caaValidator.close();
+        }
+    }
+
+    /**
+     * Checks CAA and submits the validated CSR with its attempt deadline.
+     * A missing initialized validator is an engine lifecycle error, including
+     * when policy would otherwise be disabled. Gate closure is reported as
+     * service unavailability and invalidates the failed order. Approval
+     * refusals and lifecycle failures block the next operation that can sign,
+     * including a guard failure after the issuer has received the CSR.
+     */
+    public String issueCertificateWithCAA(ACMEAccount account, ACMEOrder order, PKCS10 pkcs10) throws Exception {
+        if (caaValidator == null) {
+            throw new IllegalStateException("ACME CAA validator is not initialized");
+        }
+
+        return caaValidator.issueCertificate(account, order, pkcs10);
     }
 
     public String randomAlphanumeric(int length) {
